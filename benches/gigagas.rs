@@ -34,6 +34,8 @@ fn bench(c: &mut Criterion, name: &str, db: InMemoryDB, txs: Vec<TxEnv>) {
     let txs = Arc::new(txs);
 
     let mut group = c.benchmark_group(format!("{}({} txs)", name, txs.len()));
+    group.sample_size(10);
+    group.measurement_time(std::time::Duration::from_secs(30));
     let mut iter_loop = 0;
     let report_metrics = rand::rng().random_range(0..10);
     let with_hints = std::env::var("WITH_HINTS").map_or(false, |s| s.parse().unwrap());

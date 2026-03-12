@@ -57,6 +57,7 @@ rust.unreachable_pub = "warn"
 [[bench]]
 name = "gigagas"
 harness = false
+required-features = ["test-utils"]
 
 [profile.release]
 codegen-units = 1

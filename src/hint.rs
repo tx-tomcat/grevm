@@ -273,6 +273,61 @@ impl ParallelExecutionHints {
                         RWType::ReadWrite,
                     );
                 }
+                ERC20Function::Approve => {
+                    if parameters.len() != 2 {
+                        return false;
+                    }
+                    let spender: [u8; 20] =
+                        parameters[0].as_slice()[12..].try_into().expect("try into failed");
+                    let allowance_slot =
+                        Self::slot_from_address(1, vec![caller, Address::new(spender)]);
+                    tx_rw_set.insert_location(
+                        LocationAndType::Storage(contract_address, allowance_slot),
+                        RWType::ReadWrite,
+                    );
+                }
+                ERC20Function::Allowance => {
+                    if parameters.len() != 2 {
+                        return false;
+                    }
+                    let owner: [u8; 20] =
+                        parameters[0].as_slice()[12..].try_into().expect("try into failed");
+                    let spender: [u8; 20] =
+                        parameters[1].as_slice()[12..].try_into().expect("try into failed");
+                    let allowance_slot = Self::slot_from_address(
+                        1,
+                        vec![Address::new(owner), Address::new(spender)],
+                    );
+                    tx_rw_set.insert_location(
+                        LocationAndType::Storage(contract_address, allowance_slot),
+                        RWType::ReadOnly,
+                    );
+                }
+                ERC20Function::BalanceOf => {
+                    if parameters.len() != 1 {
+                        return false;
+                    }
+                    let account: [u8; 20] =
+                        parameters[0].as_slice()[12..].try_into().expect("try into failed");
+                    let balance_slot = Self::slot_from_address(0, vec![Address::new(account)]);
+                    tx_rw_set.insert_location(
+                        LocationAndType::Storage(contract_address, balance_slot),
+                        RWType::ReadOnly,
+                    );
+                }
+                ERC20Function::IncreaseAllowance | ERC20Function::DecreaseAllowance => {
+                    if parameters.len() != 2 {
+                        return false;
+                    }
+                    let spender: [u8; 20] =
+                        parameters[0].as_slice()[12..].try_into().expect("try into failed");
+                    let allowance_slot =
+                        Self::slot_from_address(1, vec![caller, Address::new(spender)]);
+                    tx_rw_set.insert_location(
+                        LocationAndType::Storage(contract_address, allowance_slot),
+                        RWType::ReadWrite,
+                    );
+                }
                 _ => {
                     return false;
                 }

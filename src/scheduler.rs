@@ -690,7 +690,13 @@ where
                         self.tx_dependency.key_tx(txid, &self.scheduler_ctx.commit_idx);
                     } else {
                         self.metrics.conflict_by_estimate.fetch_add(1, Ordering::Relaxed);
-                        self.tx_dependency.add(txid, self.generate_dependent_tx(txid, &read_set));
+                        // NEMO-inspired: Defer full dependency resolution to validation,
+                        // but use the highest blocking tx as a dependency to prevent
+                        // busy-wait retries on unresolved estimates.
+                        let dep = blocking_txs.into_iter()
+                            .filter(|&tx| tx >= self.scheduler_ctx.finality_idx())
+                            .max();
+                        self.tx_dependency.add(txid, dep);
                     }
                 } else {
                     // Grevm employs an optimized thread scheduling strategy that differs
@@ -827,11 +833,17 @@ where
         tx_state.dependency = dependency;
 
         if conflict {
-            // update dependency
+            // NEMO-inspired: Resolve dependencies at validation time instead of execution
+            // time. This prevents cascading aborts — we now know the blocking tx's state
+            // is stable (it passed execution), so the dependency is reliable.
             let dep_tx = dependency.and_then(|dep| {
                 if dep >= self.scheduler_ctx.finality_idx() { Some(dep) } else { None }
             });
             self.tx_dependency.add(txid, dep_tx);
+        } else {
+            // Validation passed: unblock any txs in the DAG that were waiting on us.
+            // This is faster than waiting for the commit path to call tx_dependency.commit().
+            self.tx_dependency.remove(txid, false);
         }
         None
     }
@@ -846,6 +858,7 @@ where
         }
     }
 
+    #[allow(dead_code)]
     fn generate_dependent_tx(
         &self,
         txid: TxId,

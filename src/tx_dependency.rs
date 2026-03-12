@@ -1,7 +1,10 @@
 use crate::TxId;
 use ahash::AHashSet as HashSet;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::BinaryHeap,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Debug, Clone)]
 struct DependentState {
@@ -15,11 +18,36 @@ impl Default for DependentState {
     }
 }
 
+/// A ready tx entry for the priority queue.
+/// Higher priority (more dependents) gets dispatched first.
+/// Ties broken by lower txid (preserves deterministic serialization order).
+#[derive(Debug, Eq, PartialEq)]
+struct ReadyEntry {
+    priority: usize,
+    txid: TxId,
+}
+
+impl Ord for ReadyEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.txid.cmp(&self.txid))
+    }
+}
+
+impl PartialOrd for ReadyEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 pub(crate) struct TxDependency {
     num_txs: usize,
     dependent_state: Vec<Mutex<DependentState>>,
     affect_txs: Vec<Mutex<HashSet<TxId>>>,
     index: AtomicUsize,
+    /// NEMO-inspired priority queue: txs that unblock the most dependents execute first.
+    ready_queue: Mutex<BinaryHeap<ReadyEntry>>,
 }
 
 impl TxDependency {
@@ -29,6 +57,7 @@ impl TxDependency {
             dependent_state: (0..num_txs).map(|_| Default::default()).collect(),
             affect_txs: (0..num_txs).map(|_| Default::default()).collect(),
             index: AtomicUsize::new(0),
+            ready_queue: Mutex::new(BinaryHeap::new()),
         }
     }
 
@@ -43,10 +72,41 @@ impl TxDependency {
                 .collect(),
             affect_txs: affect_txs.into_iter().map(|affects| Mutex::new(affects)).collect(),
             index: AtomicUsize::new(0),
+            ready_queue: Mutex::new(BinaryHeap::new()),
         }
     }
 
+    /// Get the priority score for a tx (number of txs that depend on it).
+    fn priority_of(&self, txid: TxId) -> usize {
+        self.affect_txs[txid].lock().len()
+    }
+
+    /// Enqueue a ready tx into the priority queue.
+    fn enqueue_ready(&self, txid: TxId) {
+        let priority = self.priority_of(txid);
+        self.ready_queue.lock().push(ReadyEntry { priority, txid });
+    }
+
     pub(crate) fn next(&self) -> Option<TxId> {
+        // 1. Check priority queue first — these are re-scheduled txs that unblock others.
+        //    Pop one entry at a time and release the queue lock before checking dependent_state,
+        //    to avoid deadlock with enqueue_ready (which locks dependent_state → ready_queue).
+        loop {
+            let entry = self.ready_queue.lock().pop();
+            match entry {
+                Some(entry) => {
+                    let mut state = self.dependent_state[entry.txid].lock();
+                    if state.onboard && state.dependency.is_none() {
+                        state.onboard = false;
+                        return Some(entry.txid);
+                    }
+                    // Stale entry (already dispatched or re-blocked), try next
+                }
+                None => break,
+            }
+        }
+
+        // 2. Fall back to index cursor for initial sequential dispatch
         if self.index.load(Ordering::Relaxed) < self.num_txs {
             let index = self.index.fetch_add(1, Ordering::Relaxed);
             if index < self.num_txs {
@@ -71,25 +131,32 @@ impl TxDependency {
     /// This optimization balances conflict detection accuracy with computational efficiency.
     pub(crate) fn remove(&self, txid: TxId, pop_next: bool) -> Option<TxId> {
         let mut next = None;
-        let mut affects = self.affect_txs[txid].lock();
-        if affects.is_empty() {
-            return next;
-        }
-        for &tx in affects.iter() {
-            let mut dependent = self.dependent_state[tx].lock();
-            if dependent.dependency == Some(txid) {
-                dependent.dependency = None;
-                if dependent.onboard {
-                    if pop_next && tx == txid + 1 && self.index.load(Ordering::Relaxed) > tx {
-                        dependent.onboard = false;
-                        next = Some(tx);
-                    } else {
-                        self.index.fetch_min(tx, Ordering::Relaxed);
+        let mut to_enqueue = Vec::new();
+        {
+            let mut affects = self.affect_txs[txid].lock();
+            if affects.is_empty() {
+                return next;
+            }
+            for &tx in affects.iter() {
+                let mut dependent = self.dependent_state[tx].lock();
+                if dependent.dependency == Some(txid) {
+                    dependent.dependency = None;
+                    if dependent.onboard {
+                        if pop_next && tx == txid + 1 && self.index.load(Ordering::Relaxed) > tx {
+                            // Task-group optimization: same thread continues with adjacent tx
+                            dependent.onboard = false;
+                            next = Some(tx);
+                        } else {
+                            to_enqueue.push(tx);
+                        }
                     }
                 }
             }
+            affects.clear();
         }
-        affects.clear();
+        for tx in to_enqueue {
+            self.enqueue_ready(tx);
+        }
         next
     }
 
@@ -99,7 +166,8 @@ impl TxDependency {
             let mut state = self.dependent_state[next].lock();
             if state.onboard {
                 state.dependency = None;
-                self.index.fetch_min(next, Ordering::Relaxed);
+                drop(state);
+                self.enqueue_ready(next);
             }
         }
     }
@@ -118,7 +186,8 @@ impl TxDependency {
             state.onboard = true;
         }
         if state.dependency.is_none() {
-            self.index.fetch_min(txid, Ordering::Relaxed);
+            drop(state);
+            self.enqueue_ready(txid);
         }
     }
 
@@ -137,14 +206,18 @@ impl TxDependency {
                 dep_state.onboard = true;
             }
             if dep_state.dependency.is_none() {
-                self.index.fetch_min(dep_id, Ordering::Relaxed);
+                drop(dep_state);
+                drop(dep);
+                drop(state);
+                self.enqueue_ready(dep_id);
             }
         } else {
             let mut state = self.dependent_state[txid].lock();
             if !state.onboard {
                 state.onboard = true;
                 state.dependency = None;
-                self.index.fetch_min(txid, Ordering::Relaxed);
+                drop(state);
+                self.enqueue_ready(txid);
             }
         }
     }
