@@ -15,6 +15,7 @@ revm-inspector = { package = "revm-inspector", git = "https://github.com/Galxe/r
 revm-context = { package = "revm-context", git = "https://github.com/Galxe/revm", branch = "v29.0.1-gravity", default-features = false }
 
 ahash = "0.8"
+crossbeam = "0.8"
 rayon = "1.10.0"
 atomic = "0.6.0"
 parking_lot = "0.12"

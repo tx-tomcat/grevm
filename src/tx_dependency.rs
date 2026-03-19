@@ -1,237 +1,247 @@
 use crate::TxId;
 use ahash::AHashSet as HashSet;
+use crossbeam::queue::SegQueue;
 use parking_lot::Mutex;
-use std::{
-    collections::BinaryHeap,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[derive(Debug, Clone)]
-struct DependentState {
-    onboard: bool,
-    dependency: Option<TxId>,
-}
-
-impl Default for DependentState {
-    fn default() -> Self {
-        Self { onboard: true, dependency: None }
-    }
-}
-
-/// A ready tx entry for the priority queue.
-/// Higher priority (more dependents) gets dispatched first.
-/// Ties broken by lower txid (preserves deterministic serialization order).
-#[derive(Debug, Eq, PartialEq)]
-struct ReadyEntry {
-    priority: usize,
-    txid: TxId,
-}
-
-impl Ord for ReadyEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.txid.cmp(&self.txid))
-    }
-}
-
-impl PartialOrd for ReadyEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
+const TIER_HIGH_THRESHOLD: usize = 4;
+const NO_DEP: usize = usize::MAX;
 
 pub(crate) struct TxDependency {
     num_txs: usize,
-    dependent_state: Vec<Mutex<DependentState>>,
-    affect_txs: Vec<Mutex<HashSet<TxId>>>,
+    static_dependents: Vec<Vec<TxId>>,
+    static_in_degree: Vec<AtomicUsize>,
+    dynamic_dep: Vec<AtomicUsize>,
+    dynamic_reverse: Vec<Mutex<Vec<TxId>>>,
+    static_resolved: Vec<AtomicBool>,
+    dynamic_resolved: Vec<AtomicBool>,
+    onboard: Vec<AtomicBool>,
+    tier_high: SegQueue<TxId>,
+    tier_medium: SegQueue<TxId>,
+    tier_low: SegQueue<TxId>,
     index: AtomicUsize,
-    /// NEMO-inspired priority queue: txs that unblock the most dependents execute first.
-    ready_queue: Mutex<BinaryHeap<ReadyEntry>>,
 }
 
 impl TxDependency {
     pub(crate) fn new(num_txs: usize) -> Self {
         Self {
             num_txs,
-            dependent_state: (0..num_txs).map(|_| Default::default()).collect(),
-            affect_txs: (0..num_txs).map(|_| Default::default()).collect(),
+            static_dependents: vec![Vec::new(); num_txs],
+            static_in_degree: (0..num_txs).map(|_| AtomicUsize::new(0)).collect(),
+            dynamic_dep: (0..num_txs).map(|_| AtomicUsize::new(NO_DEP)).collect(),
+            dynamic_reverse: (0..num_txs).map(|_| Mutex::new(Vec::new())).collect(),
+            static_resolved: (0..num_txs).map(|_| AtomicBool::new(false)).collect(),
+            dynamic_resolved: (0..num_txs).map(|_| AtomicBool::new(false)).collect(),
+            onboard: (0..num_txs).map(|_| AtomicBool::new(true)).collect(),
+            tier_high: SegQueue::new(),
+            tier_medium: SegQueue::new(),
+            tier_low: SegQueue::new(),
             index: AtomicUsize::new(0),
-            ready_queue: Mutex::new(BinaryHeap::new()),
         }
     }
 
     pub(crate) fn create(dependent_tx: Vec<Option<TxId>>, affect_txs: Vec<HashSet<TxId>>) -> Self {
         assert_eq!(dependent_tx.len(), affect_txs.len());
         let num_txs = dependent_tx.len();
+
+        let static_dependents: Vec<Vec<TxId>> =
+            affect_txs.iter().map(|set| set.iter().copied().collect()).collect();
+
+        // Count how many predecessors each tx has.
+        // affect_txs[j] contains txs that depend on j. Count appearances.
+        let mut in_degrees = vec![0usize; num_txs];
+        for set in &affect_txs {
+            for &dep in set {
+                in_degrees[dep] += 1;
+            }
+        }
+
         Self {
             num_txs,
-            dependent_state: dependent_tx
-                .into_iter()
-                .map(|dep| Mutex::new(DependentState { onboard: true, dependency: dep }))
-                .collect(),
-            affect_txs: affect_txs.into_iter().map(|affects| Mutex::new(affects)).collect(),
+            static_dependents,
+            static_in_degree: in_degrees.into_iter().map(AtomicUsize::new).collect(),
+            dynamic_dep: (0..num_txs).map(|_| AtomicUsize::new(NO_DEP)).collect(),
+            dynamic_reverse: (0..num_txs).map(|_| Mutex::new(Vec::new())).collect(),
+            static_resolved: (0..num_txs).map(|_| AtomicBool::new(false)).collect(),
+            dynamic_resolved: (0..num_txs).map(|_| AtomicBool::new(false)).collect(),
+            onboard: (0..num_txs).map(|_| AtomicBool::new(true)).collect(),
+            tier_high: SegQueue::new(),
+            tier_medium: SegQueue::new(),
+            tier_low: SegQueue::new(),
             index: AtomicUsize::new(0),
-            ready_queue: Mutex::new(BinaryHeap::new()),
         }
     }
 
-    /// Get the priority score for a tx (number of txs that depend on it).
-    fn priority_of(&self, txid: TxId) -> usize {
-        self.affect_txs[txid].lock().len()
+    fn try_enqueue(&self, txid: TxId) {
+        if self.static_in_degree[txid].load(Ordering::Acquire) == 0
+            && self.dynamic_dep[txid].load(Ordering::Acquire) == NO_DEP
+        {
+            self.enqueue_to_tier(txid);
+        }
     }
 
-    /// Enqueue a ready tx into the priority queue.
-    fn enqueue_ready(&self, txid: TxId) {
-        let priority = self.priority_of(txid);
-        self.ready_queue.lock().push(ReadyEntry { priority, txid });
-    }
-
-    pub(crate) fn next(&self) -> Option<TxId> {
-        // 1. Check priority queue first — these are re-scheduled txs that unblock others.
-        //    Pop one entry at a time and release the queue lock before checking dependent_state,
-        //    to avoid deadlock with enqueue_ready (which locks dependent_state → ready_queue).
-        loop {
-            let entry = self.ready_queue.lock().pop();
-            match entry {
-                Some(entry) => {
-                    let mut state = self.dependent_state[entry.txid].lock();
-                    if state.onboard && state.dependency.is_none() {
-                        state.onboard = false;
-                        return Some(entry.txid);
-                    }
-                    // Stale entry (already dispatched or re-blocked), try next
-                }
-                None => break,
-            }
+    fn enqueue_to_tier(&self, txid: TxId) {
+        self.onboard[txid].store(true, Ordering::Release);
+        let count = self.static_dependents[txid].len();
+        if count >= TIER_HIGH_THRESHOLD {
+            self.tier_high.push(txid);
+        } else if count >= 1 {
+            self.tier_medium.push(txid);
+        } else {
+            self.tier_low.push(txid);
         }
-
-        // 2. Fall back to index cursor for initial sequential dispatch
-        if self.index.load(Ordering::Relaxed) < self.num_txs {
-            let index = self.index.fetch_add(1, Ordering::Relaxed);
-            if index < self.num_txs {
-                let mut state = self.dependent_state[index].lock();
-                if state.onboard && state.dependency.is_none() {
-                    state.onboard = false;
-                    return Some(index)
-                }
-            }
-        }
-        None
     }
 
     pub(crate) fn index(&self) -> usize {
         self.index.load(Ordering::Relaxed)
     }
 
-    /// The benchmark `bench_dependency_distance` tests how transaction dependency distance affects
-    /// actual conflicts. When dependency_distance ≤ 4, transactions exhibit significantly higher
-    /// conflict probability, with the most pronounced effect occurring at distance = 1.
-    /// Accordingly, Grevm specifically checks dependencies with distance = 1 when updating the DAG.
-    /// This optimization balances conflict detection accuracy with computational efficiency.
-    pub(crate) fn remove(&self, txid: TxId, pop_next: bool) -> Option<TxId> {
-        let mut next = None;
-        let mut to_enqueue = Vec::new();
-        {
-            let mut affects = self.affect_txs[txid].lock();
-            if affects.is_empty() {
-                return next;
-            }
-            for &tx in affects.iter() {
-                let mut dependent = self.dependent_state[tx].lock();
-                if dependent.dependency == Some(txid) {
-                    dependent.dependency = None;
-                    if dependent.onboard {
-                        if pop_next && tx == txid + 1 && self.index.load(Ordering::Relaxed) > tx {
-                            // Task-group optimization: same thread continues with adjacent tx
-                            dependent.onboard = false;
-                            next = Some(tx);
-                        } else {
-                            to_enqueue.push(tx);
-                        }
-                    }
+    pub(crate) fn next(&self) -> Option<TxId> {
+        // 1. Drain tiered queues in priority order
+        for tier in [&self.tier_high, &self.tier_medium, &self.tier_low] {
+            while let Some(txid) = tier.pop() {
+                if self.onboard[txid]
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(txid);
                 }
             }
-            affects.clear();
         }
-        for tx in to_enqueue {
-            self.enqueue_ready(tx);
+
+        // 2. Fallback: sequential cursor for initial dispatch
+        if self.index.load(Ordering::Relaxed) < self.num_txs {
+            let idx = self.index.fetch_add(1, Ordering::AcqRel);
+            if idx < self.num_txs
+                && self.onboard[idx]
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if self.static_in_degree[idx].load(Ordering::Acquire) == 0
+                    && self.dynamic_dep[idx].load(Ordering::Acquire) == NO_DEP
+                {
+                    return Some(idx);
+                }
+                self.onboard[idx].store(true, Ordering::Release);
+            }
         }
+
+        None
+    }
+
+    pub(crate) fn remove(&self, txid: TxId, pop_next: bool) -> Option<TxId> {
+        let mut next = None;
+
+        // Static edges — guarded by static_resolved (set once, NEVER reset)
+        if self.static_resolved[txid]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            for &dep in &self.static_dependents[txid] {
+                let prev = self.static_in_degree[dep].fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 {
+                    if pop_next
+                        && dep == txid + 1
+                        && self.index.load(Ordering::Relaxed) > dep
+                        && self.dynamic_dep[dep].load(Ordering::Acquire) == NO_DEP
+                        && self.onboard[dep]
+                            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        next = Some(dep);
+                        continue;
+                    }
+                    self.try_enqueue(dep);
+                }
+            }
+        }
+
+        // Dynamic reverse edges — guarded by dynamic_resolved (reset on re-schedule)
+        if self.dynamic_resolved[txid]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut reverse = self.dynamic_reverse[txid].lock();
+            for &dep in reverse.iter() {
+                if self.dynamic_dep[dep]
+                    .compare_exchange(txid, NO_DEP, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.try_enqueue(dep);
+                }
+            }
+            reverse.clear();
+        }
+
         next
+    }
+
+    pub(crate) fn add(&self, txid: TxId, dep_id: Option<TxId>) {
+        self.dynamic_resolved[txid].store(false, Ordering::Release);
+
+        if let Some(dep_id) = dep_id {
+            self.dynamic_dep[txid].store(dep_id, Ordering::Release);
+            self.onboard[txid].store(true, Ordering::Release);
+            self.dynamic_reverse[dep_id].lock().push(txid);
+            self.dynamic_resolved[dep_id].store(false, Ordering::Release);
+            self.onboard[dep_id].store(true, Ordering::Release);
+            self.try_enqueue(dep_id);
+            self.try_enqueue(txid);
+        } else {
+            self.dynamic_dep[txid].store(NO_DEP, Ordering::Release);
+            self.onboard[txid].store(true, Ordering::Release);
+            self.try_enqueue(txid);
+        }
+    }
+
+    pub(crate) fn key_tx(&self, txid: TxId, commit_idx: &AtomicUsize) {
+        self.dynamic_resolved[txid].store(false, Ordering::Release);
+
+        if txid > commit_idx.load(Ordering::Acquire) {
+            self.dynamic_dep[txid].store(txid, Ordering::Release);
+        }
+        self.onboard[txid].store(true, Ordering::Release);
+        self.try_enqueue(txid);
     }
 
     pub(crate) fn commit(&self, txid: TxId) {
         let next = txid + 1;
         if next < self.num_txs {
-            let mut state = self.dependent_state[next].lock();
-            if state.onboard {
-                state.dependency = None;
-                drop(state);
-                self.enqueue_ready(next);
-            }
-        }
-    }
-
-    /// When transactions fail due to EVM execution errors or access incorrect miner/self-destructed
-    /// states, Grevm assigns them a special self-referential dependency (where dependency equals
-    /// the transaction's own ID). This dependency is only cleared when commit_idx matches txid,
-    /// ensuring the transaction can only proceed after obtaining the correct account state. This
-    /// mechanism guarantees state consistency while maintaining parallel execution capabilities.
-    pub(crate) fn key_tx(&self, txid: TxId, commit_idx: &AtomicUsize) {
-        let mut state = self.dependent_state[txid].lock();
-        if txid > commit_idx.load(Ordering::Acquire) {
-            state.dependency = Some(txid);
-        }
-        if !state.onboard {
-            state.onboard = true;
-        }
-        if state.dependency.is_none() {
-            drop(state);
-            self.enqueue_ready(txid);
-        }
-    }
-
-    pub(crate) fn add(&self, txid: TxId, dep_id: Option<TxId>) {
-        if let Some(dep_id) = dep_id {
-            let mut dep = self.affect_txs[dep_id].lock();
-            let mut dep_state = self.dependent_state[dep_id].lock();
-            let mut state = self.dependent_state[txid].lock();
-            state.dependency = Some(dep_id);
-            if !state.onboard {
-                state.onboard = true;
-            }
-
-            dep.insert(txid);
-            if !dep_state.onboard {
-                dep_state.onboard = true;
-            }
-            if dep_state.dependency.is_none() {
-                drop(dep_state);
-                drop(dep);
-                drop(state);
-                self.enqueue_ready(dep_id);
-            }
-        } else {
-            let mut state = self.dependent_state[txid].lock();
-            if !state.onboard {
-                state.onboard = true;
-                state.dependency = None;
-                drop(state);
-                self.enqueue_ready(txid);
-            }
+            // Clear sequential dependency
+            let _ = self.dynamic_dep[next].compare_exchange(
+                txid,
+                NO_DEP,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            // Clear self-referential dep (from key_tx)
+            let _ = self.dynamic_dep[next].compare_exchange(
+                next,
+                NO_DEP,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            self.try_enqueue(next);
         }
     }
 
     #[allow(dead_code)]
     pub(crate) fn print(&self) {
-        let dependent_tx: Vec<(TxId, DependentState)> =
-            self.dependent_state.iter().map(|dep| dep.lock().clone()).enumerate().collect();
-        let affect_txs: Vec<(TxId, HashSet<TxId>)> =
-            self.affect_txs.iter().map(|affects| affects.lock().clone()).enumerate().collect();
+        let deps: Vec<(TxId, usize, usize)> = (0..self.num_txs)
+            .map(|i| {
+                (
+                    i,
+                    self.static_in_degree[i].load(Ordering::Relaxed),
+                    self.dynamic_dep[i].load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        let static_deps: Vec<(TxId, &Vec<TxId>)> =
+            self.static_dependents.iter().enumerate().filter(|(_, v)| !v.is_empty()).collect();
         tracing::debug!(
             target: "grevm::tx_dependency",
-            ?dependent_tx,
-            ?affect_txs,
+            ?deps,
+            ?static_deps,
             "dependency state dump",
         );
     }
